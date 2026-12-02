@@ -3,6 +3,10 @@
 import sys
 import math
 import argparse
+import re
+
+
+THREE_CONSECUTIVE_KMER_RE = re.compile(r"\b(\w+)\s+\1\b\s\1\b")
 
 
 def parse_info(info_str):
@@ -137,10 +141,8 @@ def select_motif_index(info_dict, vcf_motif):
 
     statuses = split_pipe_field(info_dict, "stranno_motif_status")
 
-    # Medaka/STRdust may not have MOTIF/PERIOD from original caller.
-    # If stranno gives only one motif, use it.
-    if not vcf_motif and len(motifs) == 1:
-        return 0
+    if not vcf_motif:
+        return None
 
     best_idx = None
     best_score = -1
@@ -154,7 +156,7 @@ def select_motif_index(info_dict, vcf_motif):
         elif match_score == 1:
             score = 50
         else:
-            score = 0
+            continue
 
         if status == "E":
             score += 10
@@ -165,11 +167,88 @@ def select_motif_index(info_dict, vcf_motif):
             best_score = score
             best_idx = i
 
-    # If no motif match but stranno has motifs, keep the first motif instead of losing the record.
-    if best_score <= 0:
-        return 0
-
     return best_idx
+
+
+def primitive_motif(motif):
+    """Reduce a repeated motif such as CAGCAG to its shortest unit."""
+    motif = (motif or "").upper()
+    for size in range(1, len(motif) + 1):
+        if len(motif) % size == 0:
+            unit = motif[:size]
+            if unit * (len(motif) // size) == motif:
+                return unit
+    return motif
+
+
+def parse_reference_motifs(info_dict, fallback_motif=""):
+    """Get reference motifs in the form expected by the AoU LPS algorithm."""
+    raw = info_dict.get("MOTIFS") or info_dict.get("MOTIF") or fallback_motif
+    if not raw or raw == ".":
+        return []
+    return [m.upper() for m in raw.split(",") if m and m != "."]
+
+
+def find_aou_lps_for_allele(allele, ref_motifs):
+    """
+    Find the longest perfect sequence using the AoU calculateLPS.py algorithm.
+
+    Returns its length in base pairs and its motif. Reference motifs are searched
+    first. If none dominates, novel motifs of 1-20 bp occurring at least three
+    times consecutively are considered.
+    """
+    if not allele or allele == ".":
+        return -1, None
+
+    allele = allele.upper()
+    span_covered = 0
+    top_lps_length = 0
+    top_lps_motif = None
+
+    for motif in ref_motifs:
+        motif = motif.upper()
+        if not motif:
+            continue
+        matches = re.findall(f"(?:{re.escape(motif)})+", allele)
+        if not matches:
+            continue
+
+        current_max_match = max(matches, key=len)
+        if len(current_max_match) > 0.5 * len(allele):
+            return len(current_max_match), primitive_motif(motif)
+
+        span_covered += sum(len(match) for match in matches)
+        if len(current_max_match) > top_lps_length:
+            top_lps_length = len(current_max_match)
+            top_lps_motif = primitive_motif(motif)
+
+    if (len(allele) - span_covered) > top_lps_length:
+        max_kmer_len = min(20, len(allele) // 3)
+        for kmer_len in range(1, max_kmer_len + 1):
+            words = " ".join(re.findall("." * kmer_len, allele))
+            novel_motifs = THREE_CONSECUTIVE_KMER_RE.findall(words)
+
+            for motif in set(novel_motifs):
+                matches = re.findall(f"(?:{re.escape(motif)})+", allele)
+                if not matches:
+                    continue
+
+                current_max_match = max(matches, key=len)
+                simple_motif = primitive_motif(motif)
+                if len(current_max_match) > 0.5 * len(allele):
+                    return len(current_max_match), simple_motif
+
+                if len(current_max_match) > top_lps_length:
+                    top_lps_length = len(current_max_match)
+                    top_lps_motif = simple_motif
+
+    return top_lps_length, top_lps_motif
+
+
+def lps_repeat_count(lps_bp, motif):
+    if lps_bp is None or lps_bp <= 0 or not motif:
+        return float("nan")
+    return lps_bp / len(motif)
 
 
 def get_motif_specific_counts(info_dict, motif_idx):
@@ -341,7 +420,7 @@ def get_pop_median(info_dict, pop_prefix, motif_idx):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Annotate ATaRVa VCF with adaptive regularized z-scores and p-values using ATaRVa LPS and AL-derived total repeat length."
+        description="Annotate ATaRVa VCF with AoU-style sequence-derived LPS, adaptive regularized z-scores, and p-values."
     )
     parser.add_argument("input_vcf", help="Path to input VCF file")
     parser.add_argument("sample_name", help="Sample name in VCF header")
@@ -350,7 +429,7 @@ def main():
         "--lps",
         default=None,
         required=False,
-        help="Optional/deprecated (LPS values are read directly from ATaRVa FORMAT/LPS)"
+        help="Optional/deprecated (LPS values are calculated from allele sequences)"
     )
 
     args = parser.parse_args()
@@ -360,14 +439,24 @@ def main():
     output_vcf = args.output_vcf
 
     new_headers = [
-        '##INFO=<ID=TR_MATCHED_MOTIF_INDEX,Number=1,Type=Integer,Description="Selected index in stranno_motif used for count/stat lookup">',
-        '##INFO=<ID=TR_MATCHED_MOTIF,Number=1,Type=String,Description="Selected motif from stranno_motif used for count/stat lookup">',
-        '##INFO=<ID=TR_H1_REPCN,Number=1,Type=Float,Description="Allele 1 repeat count (ATaRVa FORMAT/LPS)">',
-        '##INFO=<ID=TR_H2_REPCN,Number=1,Type=Float,Description="Allele 2 repeat count (ATaRVa FORMAT/LPS)">',
+        '##INFO=<ID=TR_MATCHED_MOTIF_INDEX,Number=1,Type=Integer,Description="Shared allele index in stranno_motif used for count/stat lookup; omitted when alleles differ">',
+        '##INFO=<ID=TR_MATCHED_MOTIF,Number=1,Type=String,Description="Shared allele motif from stranno_motif used for count/stat lookup; omitted when alleles differ">',
+        '##INFO=<ID=TR_H1_MATCHED_MOTIF_INDEX,Number=1,Type=Integer,Description="Allele 1 index in stranno_motif matched to sequence-derived LPS motif">',
+        '##INFO=<ID=TR_H2_MATCHED_MOTIF_INDEX,Number=1,Type=Integer,Description="Allele 2 index in stranno_motif matched to sequence-derived LPS motif">',
+        '##INFO=<ID=TR_H1_MATCHED_MOTIF,Number=1,Type=String,Description="Allele 1 motif from stranno_motif matched to sequence-derived LPS motif">',
+        '##INFO=<ID=TR_H2_MATCHED_MOTIF,Number=1,Type=String,Description="Allele 2 motif from stranno_motif matched to sequence-derived LPS motif">',
+        '##INFO=<ID=TR_H1_REPCN,Number=1,Type=Float,Description="Allele 1 AoU-style longest perfect sequence length in repeat units">',
+        '##INFO=<ID=TR_H2_REPCN,Number=1,Type=Float,Description="Allele 2 AoU-style longest perfect sequence length in repeat units">',
 
         '##INFO=<ID=LPS,Number=.,Type=String,Description="Longest pure motif repeat count from ATaRVa FORMAT/LPS (e.g. 2,2 or 22,19)">',
-        '##INFO=<ID=TR_H1_LPS,Number=1,Type=Float,Description="Allele 1 longest pure repeat count (LPS) from ATaRVa">',
-        '##INFO=<ID=TR_H2_LPS,Number=1,Type=Float,Description="Allele 2 longest pure repeat count (LPS) from ATaRVa">',
+        '##INFO=<ID=TR_H1_ATARVA_LPS,Number=1,Type=Float,Description="Allele 1 original longest pure repeat count from ATaRVa FORMAT/LPS">',
+        '##INFO=<ID=TR_H2_ATARVA_LPS,Number=1,Type=Float,Description="Allele 2 original longest pure repeat count from ATaRVa FORMAT/LPS">',
+        '##INFO=<ID=TR_H1_LPS_BP,Number=1,Type=Integer,Description="Allele 1 AoU-style longest perfect sequence length in base pairs">',
+        '##INFO=<ID=TR_H2_LPS_BP,Number=1,Type=Integer,Description="Allele 2 AoU-style longest perfect sequence length in base pairs">',
+        '##INFO=<ID=TR_H1_LPS_MOTIF,Number=1,Type=String,Description="Allele 1 motif identified by AoU-style longest perfect sequence calculation">',
+        '##INFO=<ID=TR_H2_LPS_MOTIF,Number=1,Type=String,Description="Allele 2 motif identified by AoU-style longest perfect sequence calculation">',
+        '##INFO=<ID=TR_H1_LPS,Number=1,Type=Float,Description="Allele 1 AoU-style longest perfect sequence length in repeat units">',
+        '##INFO=<ID=TR_H2_LPS,Number=1,Type=Float,Description="Allele 2 AoU-style longest perfect sequence length in repeat units">',
 
         '##INFO=<ID=TR_TENK10K_H1_Z,Number=1,Type=Float,Description="Allele 1 z-score using stranno_tenk10k median/stdev">',
         '##INFO=<ID=TR_TENK10K_H2_Z,Number=1,Type=Float,Description="Allele 2 z-score using stranno_tenk10k median/stdev">',
@@ -442,38 +531,56 @@ def main():
             vcf_motif, period = get_vcf_motif_and_period(info)
             alt_list = [] if alt in ("", ".") else alt.split(",")
 
-            motif_idx = None
-            matched_motif = None
+            motif_indices = [None, None]
+            matched_motifs = [None, None]
 
-            # Parse ATaRVa FORMAT/LPS
+            # Preserve the original ATaRVa FORMAT/LPS values for comparison.
             raw_lps = fmt_dict.get("LPS", "")
-            lps_h1, lps_h2 = parse_two_values(raw_lps)
+            atarva_lps_h1, atarva_lps_h2 = parse_two_values(raw_lps)
 
             if alleles[0] is None:
-                lps_h1 = float("nan")
+                atarva_lps_h1 = float("nan")
             if alleles[1] is None:
-                lps_h2 = float("nan")
+                atarva_lps_h2 = float("nan")
 
             if raw_lps and raw_lps not in ("", ".", ".,."):
                 info["LPS"] = raw_lps
-            if not math.isnan(lps_h1):
-                info["TR_H1_LPS"] = fmt_num(lps_h1)
-            if not math.isnan(lps_h2):
-                info["TR_H2_LPS"] = fmt_num(lps_h2)
+            if not math.isnan(atarva_lps_h1):
+                info["TR_H1_ATARVA_LPS"] = fmt_num(atarva_lps_h1)
+            if not math.isnan(atarva_lps_h2):
+                info["TR_H2_ATARVA_LPS"] = fmt_num(atarva_lps_h2)
 
-            # Use ATaRVa LPS as repeat count for z-score and p-value calculation
-            a1_rep = lps_h1
-            a2_rep = lps_h2
+            # Recalculate LPS directly from each genotype allele sequence using the
+            # AoU calculateLPS.py algorithm, including novel motif discovery.
+            ref_motifs = parse_reference_motifs(info, vcf_motif)
+            allele_seqs = [
+                get_allele_seq(ref, alt_list, alleles[0]),
+                get_allele_seq(ref, alt_list, alleles[1]),
+            ]
+            lps_results = [
+                find_aou_lps_for_allele(allele_seqs[0], ref_motifs),
+                find_aou_lps_for_allele(allele_seqs[1], ref_motifs),
+            ]
+            lps_bp = [lps_results[0][0], lps_results[1][0]]
+            lps_motifs = [lps_results[0][1], lps_results[1][1]]
+            repeat_counts = [
+                lps_repeat_count(lps_bp[0], lps_motifs[0]),
+                lps_repeat_count(lps_bp[1], lps_motifs[1]),
+            ]
+            a1_rep, a2_rep = repeat_counts
 
-            # Fallback only if LPS was completely omitted from FORMAT
-            if math.isnan(a1_rep) and math.isnan(a2_rep) and not raw_lps:
-                if "CN" in fmt_dict:
-                    c1, c2 = parse_two_values(fmt_dict.get("CN", ""))
-                    a1_rep = c1 if alleles[0] is not None else float("nan")
-                    a2_rep = c2 if alleles[1] is not None else float("nan")
-                else:
-                    a1_rep = get_repeat_count_from_sequence(ref, alt_list, alleles[0], period)
-                    a2_rep = get_repeat_count_from_sequence(ref, alt_list, alleles[1], period)
+            if lps_bp[0] > 0:
+                info["TR_H1_LPS_BP"] = str(lps_bp[0])
+            if lps_bp[1] > 0:
+                info["TR_H2_LPS_BP"] = str(lps_bp[1])
+            if lps_motifs[0]:
+                info["TR_H1_LPS_MOTIF"] = lps_motifs[0]
+            if lps_motifs[1]:
+                info["TR_H2_LPS_MOTIF"] = lps_motifs[1]
+            if not math.isnan(a1_rep):
+                info["TR_H1_LPS"] = fmt_num(a1_rep)
+            if not math.isnan(a2_rep):
+                info["TR_H2_LPS"] = fmt_num(a2_rep)
 
             z_values = {
                 "tenk_h1": float("nan"),
@@ -487,11 +594,15 @@ def main():
             has_stranno = "stranno_motif" in info and "stranno_motif_counts" in info
 
             if has_stranno:
-                motif_idx = select_motif_index(info, vcf_motif)
+                for hap_idx in range(2):
+                    motif_indices[hap_idx] = select_motif_index(info, lps_motifs[hap_idx])
+                    motif_idx = motif_indices[hap_idx]
+                    if motif_idx is None:
+                        continue
 
-                if motif_idx is not None:
-                    matched_motif = get_pipe_value(info, "stranno_motif", motif_idx)
-
+                    matched_motifs[hap_idx] = get_pipe_value(info, "stranno_motif", motif_idx)
+                    hap = f"h{hap_idx + 1}"
+                    observed = repeat_counts[hap_idx]
                     stats = {
                         "tenk": (
                             get_pop_median(info, "tenk10k", motif_idx),
@@ -508,8 +619,7 @@ def main():
                     }
 
                     for pop, (med, sd) in stats.items():
-                        z_values[f"{pop}_h1"] = zscore(a1_rep, med, sd, period)
-                        z_values[f"{pop}_h2"] = zscore(a2_rep, med, sd, period)
+                        z_values[f"{pop}_{hap}"] = zscore(observed, med, sd)
 
             # Parse Allele Lengths (AL in base pairs) from FORMAT
             a1_al, a2_al = parse_two_values(fmt_dict.get("AL", ""))
@@ -525,33 +635,40 @@ def main():
 
             # TRExplorer HPRC256:Length is floor(total allele bp / motif bp).
             # Convert ATaRVa AL to the same repeat-count definition before comparison.
-            a1_tl_repcn = float("nan")
-            a2_tl_repcn = float("nan")
-            if not math.isnan(period) and period > 0:
-                if not math.isnan(a1_al):
-                    a1_tl_repcn = math.floor(a1_al / period)
-                if not math.isnan(a2_al):
-                    a2_tl_repcn = math.floor(a2_al / period)
+            tl_repeat_counts = [float("nan"), float("nan")]
+            for hap_idx, allele_length in enumerate((a1_al, a2_al)):
+                matched_motif = matched_motifs[hap_idx]
+                if matched_motif and not math.isnan(allele_length):
+                    tl_repeat_counts[hap_idx] = math.floor(allele_length / len(matched_motif))
+            a1_tl_repcn, a2_tl_repcn = tl_repeat_counts
 
             # Calculate HPRC256 Total Length z-score in repeat-count units.
             z_tl_h1 = float("nan")
             z_tl_h2 = float("nan")
 
-            if has_stranno and motif_idx is not None:
-                med_tl = get_pop_median(info, "hprc256totallength", motif_idx)
-                sd_tl = get_motif_specific_stat(info, "stranno_hprc256totallength_stdev", motif_idx)
-
-                tl_diff_thresh = 1.0
-                tl_min_sd = 0.5
-
-                z_tl_h1 = zscore(a1_tl_repcn, med_tl, sd_tl, lambda_sd=tl_min_sd, min_sd=tl_min_sd, min_repeat_diff=tl_diff_thresh)
-                z_tl_h2 = zscore(a2_tl_repcn, med_tl, sd_tl, lambda_sd=tl_min_sd, min_sd=tl_min_sd, min_repeat_diff=tl_diff_thresh)
+            if has_stranno:
+                tl_zscores = [float("nan"), float("nan")]
+                for hap_idx in range(2):
+                    motif_idx = motif_indices[hap_idx]
+                    if motif_idx is None:
+                        continue
+                    med_tl = get_pop_median(info, "hprc256totallength", motif_idx)
+                    sd_tl = get_motif_specific_stat(info, "stranno_hprc256totallength_stdev", motif_idx)
+                    tl_zscores[hap_idx] = zscore(
+                        tl_repeat_counts[hap_idx], med_tl, sd_tl,
+                        lambda_sd=0.5, min_sd=0.5, min_repeat_diff=1.0,
+                    )
+                z_tl_h1, z_tl_h2 = tl_zscores
 
             rec = {
                 "fields": fields,
                 "info": info,
-                "motif_idx": motif_idx,
-                "matched_motif": matched_motif,
+                "motif_indices": motif_indices,
+                "matched_motifs": matched_motifs,
+                "lps_bp": lps_bp,
+                "lps_motifs": lps_motifs,
+                "atarva_lps_h1": atarva_lps_h1,
+                "atarva_lps_h2": atarva_lps_h2,
                 "a1_rep": a1_rep,
                 "a2_rep": a2_rep,
                 "a1_al": a1_al,
@@ -614,11 +731,26 @@ def main():
         for rec in records:
             info = rec["info"]
 
-            if rec["motif_idx"] is not None:
-                info["TR_MATCHED_MOTIF_INDEX"] = str(rec["motif_idx"])
+            motif_indices = rec["motif_indices"]
+            matched_motifs = rec["matched_motifs"]
+            if motif_indices[0] is not None:
+                info["TR_H1_MATCHED_MOTIF_INDEX"] = str(motif_indices[0])
+            if motif_indices[1] is not None:
+                info["TR_H2_MATCHED_MOTIF_INDEX"] = str(motif_indices[1])
+            if matched_motifs[0] is not None:
+                info["TR_H1_MATCHED_MOTIF"] = matched_motifs[0]
+            if matched_motifs[1] is not None:
+                info["TR_H2_MATCHED_MOTIF"] = matched_motifs[1]
 
-            if rec["matched_motif"] is not None:
-                info["TR_MATCHED_MOTIF"] = rec["matched_motif"]
+            # Preserve the legacy record-level fields only when both called
+            # alleles use the same population motif.
+            called_pairs = [
+                (idx, motif) for idx, motif in zip(motif_indices, matched_motifs)
+                if idx is not None and motif is not None
+            ]
+            if called_pairs and all(pair == called_pairs[0] for pair in called_pairs):
+                info["TR_MATCHED_MOTIF_INDEX"] = str(called_pairs[0][0])
+                info["TR_MATCHED_MOTIF"] = called_pairs[0][1]
 
             info["TR_H1_REPCN"] = fmt_num(rec["a1_rep"])
             info["TR_H2_REPCN"] = fmt_num(rec["a2_rep"])
