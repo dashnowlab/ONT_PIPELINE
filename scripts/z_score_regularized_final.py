@@ -222,24 +222,39 @@ def find_aou_lps_for_allele(allele, ref_motifs):
             top_lps_length = len(current_max_match)
             top_lps_motif = primitive_motif(motif)
 
+    max_ref_motif_len = max((len(m) for m in ref_motifs), default=0)
+    has_non_homopolymer_ref = bool(ref_motifs) and all(len(m) > 1 for m in ref_motifs)
+    min_novel_kmer_len = 2 if has_non_homopolymer_ref else 1
+
     if (len(allele) - span_covered) > top_lps_length:
         max_kmer_len = min(20, len(allele) // 3)
-        for kmer_len in range(1, max_kmer_len + 1):
+        for kmer_len in range(min_novel_kmer_len, max_kmer_len + 1):
             words = " ".join(re.findall("." * kmer_len, allele))
             novel_motifs = THREE_CONSECUTIVE_KMER_RE.findall(words)
 
             for motif in set(novel_motifs):
+                simple_motif = primitive_motif(motif)
+                if has_non_homopolymer_ref and len(simple_motif) == 1:
+                    continue
+
                 matches = re.findall(f"(?:{re.escape(motif)})+", allele)
                 if not matches:
                     continue
 
                 current_max_match = max(matches, key=len)
-                simple_motif = primitive_motif(motif)
-                if len(current_max_match) > 0.5 * len(allele):
-                    return len(current_max_match), simple_motif
+                match_len = len(current_max_match)
 
-                if len(current_max_match) > top_lps_length:
-                    top_lps_length = len(current_max_match)
+                # For long VNTR reference motifs (>20 bp, e.g. PLIN4 99 bp),
+                # avoid latching onto tiny incidental short k-mers unless a
+                # novel motif genuinely dominates the allele (>50% coverage).
+                if max_ref_motif_len > 20 and match_len <= 0.5 * len(allele):
+                    continue
+
+                if match_len > 0.5 * len(allele):
+                    return match_len, simple_motif
+
+                if match_len > top_lps_length:
+                    top_lps_length = match_len
                     top_lps_motif = simple_motif
 
     return top_lps_length, top_lps_motif
@@ -324,13 +339,29 @@ def zscore(v, mu, sd, period=None,
     return (v - mu) / effective_sd
 
 
+def robust_sd(sd, med, pct99):
+    """
+    Cap outlier-inflated parametric stdev using the 99th percentile
+    (for a normal right tail, Z_0.99 = 2.326348). Prevents a few extreme
+    carriers in small reference panels from masking true expansions.
+    """
+    sd = safe_float(sd)
+    med = safe_float(med)
+    pct99 = safe_float(pct99)
+    if math.isnan(sd):
+        return float("nan")
+    if not math.isnan(med) and not math.isnan(pct99) and pct99 > med:
+        p99_sd = (pct99 - med) / 2.326348
+        return min(sd, p99_sd)
+    return sd
+
+
 def norm_sf(z):
-    """Two-sided p-value from regularized z-score."""
+    """One-sided upper-tail p-value for expansion testing (Z > 0)."""
     z = safe_float(z)
     if math.isnan(z):
         return float("nan")
-    z = abs(z)
-    return math.erfc(z / math.sqrt(2.0))
+    return 0.5 * math.erfc(z / math.sqrt(2.0))
 
 
 def p_adj_bh(values):
@@ -418,6 +449,13 @@ def get_pop_median(info_dict, pop_prefix, motif_idx):
     return val
 
 
+def get_pop_pct99(info_dict, pop_prefix, motif_idx):
+    val = get_motif_specific_stat(info_dict, f"stranno_{pop_prefix}_pct99_adjusted", motif_idx)
+    if math.isnan(val):
+        val = get_motif_specific_stat(info_dict, f"stranno_{pop_prefix}_pct99", motif_idx)
+    return val
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Annotate ATaRVa VCF with AoU-style sequence-derived LPS, adaptive regularized z-scores, and p-values."
@@ -457,25 +495,31 @@ def main():
         '##INFO=<ID=TR_H2_LPS_MOTIF,Number=1,Type=String,Description="Allele 2 motif identified by AoU-style longest perfect sequence calculation">',
         '##INFO=<ID=TR_H1_LPS,Number=1,Type=Float,Description="Allele 1 AoU-style longest perfect sequence length in repeat units">',
         '##INFO=<ID=TR_H2_LPS,Number=1,Type=Float,Description="Allele 2 AoU-style longest perfect sequence length in repeat units">',
+        '##INFO=<ID=TR_H1_NOVEL_MOTIF,Number=1,Type=String,Description="TRUE if allele 1 LPS motif does not match any stranno catalog motif (or reference motif when unannotated), FALSE otherwise">',
+        '##INFO=<ID=TR_H2_NOVEL_MOTIF,Number=1,Type=String,Description="TRUE if allele 2 LPS motif does not match any stranno catalog motif (or reference motif when unannotated), FALSE otherwise">',
+        '##INFO=<ID=TR_H1_EXCEEDS_PCT99,Number=1,Type=String,Description="TRUE if allele 1 exceeds population 99th percentile in any evaluated cohort, FALSE otherwise">',
+        '##INFO=<ID=TR_H2_EXCEEDS_PCT99,Number=1,Type=String,Description="TRUE if allele 2 exceeds population 99th percentile in any evaluated cohort, FALSE otherwise">',
+        '##INFO=<ID=TR_H1_PCT99_COHORTS,Number=1,Type=String,Description="Comma-separated list of cohorts where allele 1 exceeds population 99th percentile (or NONE)">',
+        '##INFO=<ID=TR_H2_PCT99_COHORTS,Number=1,Type=String,Description="Comma-separated list of cohorts where allele 2 exceeds population 99th percentile (or NONE)">',
 
-        '##INFO=<ID=TR_TENK10K_H1_Z,Number=1,Type=Float,Description="Allele 1 z-score using stranno_tenk10k median/stdev">',
-        '##INFO=<ID=TR_TENK10K_H2_Z,Number=1,Type=Float,Description="Allele 2 z-score using stranno_tenk10k median/stdev">',
-        '##INFO=<ID=TR_TENK10K_H1_P,Number=1,Type=Float,Description="Allele 1 two-sided p-value">',
-        '##INFO=<ID=TR_TENK10K_H2_P,Number=1,Type=Float,Description="Allele 2 two-sided p-value">',
+        '##INFO=<ID=TR_TENK10K_H1_Z,Number=1,Type=Float,Description="Allele 1 total length z-score using AL-derived repeat count and stranno_tenk10k median/stdev (pct99-capped)">',
+        '##INFO=<ID=TR_TENK10K_H2_Z,Number=1,Type=Float,Description="Allele 2 total length z-score using AL-derived repeat count and stranno_tenk10k median/stdev (pct99-capped)">',
+        '##INFO=<ID=TR_TENK10K_H1_P,Number=1,Type=Float,Description="Allele 1 one-sided upper-tail p-value for expansion">',
+        '##INFO=<ID=TR_TENK10K_H2_P,Number=1,Type=Float,Description="Allele 2 one-sided upper-tail p-value for expansion">',
         '##INFO=<ID=TR_TENK10K_H1_PADJ,Number=1,Type=Float,Description="Allele 1 BH-adjusted p-value">',
         '##INFO=<ID=TR_TENK10K_H2_PADJ,Number=1,Type=Float,Description="Allele 2 BH-adjusted p-value">',
 
-        '##INFO=<ID=TR_AOU1027_H1_Z,Number=1,Type=Float,Description="Allele 1 z-score using stranno_aou1027 median/stdev">',
-        '##INFO=<ID=TR_AOU1027_H2_Z,Number=1,Type=Float,Description="Allele 2 z-score using stranno_aou1027 median/stdev">',
-        '##INFO=<ID=TR_AOU1027_H1_P,Number=1,Type=Float,Description="Allele 1 two-sided p-value">',
-        '##INFO=<ID=TR_AOU1027_H2_P,Number=1,Type=Float,Description="Allele 2 two-sided p-value">',
+        '##INFO=<ID=TR_AOU1027_H1_Z,Number=1,Type=Float,Description="Allele 1 LPS z-score using stranno_aou1027 median/stdev (pct99-capped)">',
+        '##INFO=<ID=TR_AOU1027_H2_Z,Number=1,Type=Float,Description="Allele 2 LPS z-score using stranno_aou1027 median/stdev (pct99-capped)">',
+        '##INFO=<ID=TR_AOU1027_H1_P,Number=1,Type=Float,Description="Allele 1 one-sided upper-tail p-value for expansion">',
+        '##INFO=<ID=TR_AOU1027_H2_P,Number=1,Type=Float,Description="Allele 2 one-sided upper-tail p-value for expansion">',
         '##INFO=<ID=TR_AOU1027_H1_PADJ,Number=1,Type=Float,Description="Allele 1 BH-adjusted p-value">',
         '##INFO=<ID=TR_AOU1027_H2_PADJ,Number=1,Type=Float,Description="Allele 2 BH-adjusted p-value">',
 
-        '##INFO=<ID=TR_HPRC256_H1_Z,Number=1,Type=Float,Description="Allele 1 z-score using stranno_hprc256 median/stdev">',
-        '##INFO=<ID=TR_HPRC256_H2_Z,Number=1,Type=Float,Description="Allele 2 z-score using stranno_hprc256 median/stdev">',
-        '##INFO=<ID=TR_HPRC256_H1_P,Number=1,Type=Float,Description="Allele 1 two-sided p-value">',
-        '##INFO=<ID=TR_HPRC256_H2_P,Number=1,Type=Float,Description="Allele 2 two-sided p-value">',
+        '##INFO=<ID=TR_HPRC256_H1_Z,Number=1,Type=Float,Description="Allele 1 LPS z-score using stranno_hprc256 median/stdev (pct99-capped)">',
+        '##INFO=<ID=TR_HPRC256_H2_Z,Number=1,Type=Float,Description="Allele 2 LPS z-score using stranno_hprc256 median/stdev (pct99-capped)">',
+        '##INFO=<ID=TR_HPRC256_H1_P,Number=1,Type=Float,Description="Allele 1 one-sided upper-tail p-value for expansion">',
+        '##INFO=<ID=TR_HPRC256_H2_P,Number=1,Type=Float,Description="Allele 2 one-sided upper-tail p-value for expansion">',
         '##INFO=<ID=TR_HPRC256_H1_PADJ,Number=1,Type=Float,Description="Allele 1 BH-adjusted p-value">',
         '##INFO=<ID=TR_HPRC256_H2_PADJ,Number=1,Type=Float,Description="Allele 2 BH-adjusted p-value">',
 
@@ -483,10 +527,10 @@ def main():
         '##INFO=<ID=TR_H2_AL,Number=1,Type=Float,Description="Allele 2 length in base pairs from FORMAT/AL">',
         '##INFO=<ID=TR_H1_TL_REPCN,Number=1,Type=Integer,Description="Allele 1 total length in repeat units, calculated as floor(FORMAT/AL divided by motif length)">',
         '##INFO=<ID=TR_H2_TL_REPCN,Number=1,Type=Integer,Description="Allele 2 total length in repeat units, calculated as floor(FORMAT/AL divided by motif length)">',
-        '##INFO=<ID=TR_HPRC256_TL_H1_Z,Number=1,Type=Float,Description="Allele 1 total length z-score using AL-derived repeat count and stranno_hprc256totallength median/stdev in repeat units">',
-        '##INFO=<ID=TR_HPRC256_TL_H2_Z,Number=1,Type=Float,Description="Allele 2 total length z-score using AL-derived repeat count and stranno_hprc256totallength median/stdev in repeat units">',
-        '##INFO=<ID=TR_HPRC256_TL_H1_P,Number=1,Type=Float,Description="Allele 1 total length two-sided p-value">',
-        '##INFO=<ID=TR_HPRC256_TL_H2_P,Number=1,Type=Float,Description="Allele 2 total length two-sided p-value">',
+        '##INFO=<ID=TR_HPRC256_TL_H1_Z,Number=1,Type=Float,Description="Allele 1 total length z-score using AL-derived repeat count and stranno_hprc256totallength median/stdev (pct99-capped)">',
+        '##INFO=<ID=TR_HPRC256_TL_H2_Z,Number=1,Type=Float,Description="Allele 2 total length z-score using AL-derived repeat count and stranno_hprc256totallength median/stdev (pct99-capped)">',
+        '##INFO=<ID=TR_HPRC256_TL_H1_P,Number=1,Type=Float,Description="Allele 1 total length one-sided upper-tail p-value for expansion">',
+        '##INFO=<ID=TR_HPRC256_TL_H2_P,Number=1,Type=Float,Description="Allele 2 total length one-sided upper-tail p-value for expansion">',
         '##INFO=<ID=TR_HPRC256_TL_H1_PADJ,Number=1,Type=Float,Description="Allele 1 total length BH-adjusted p-value">',
         '##INFO=<ID=TR_HPRC256_TL_H2_PADJ,Number=1,Type=Float,Description="Allele 2 total length BH-adjusted p-value">',
     ]
@@ -592,6 +636,10 @@ def main():
             }
 
             has_stranno = "stranno_motif" in info and "stranno_motif_counts" in info
+            ref_motif_idx = select_motif_index(info, vcf_motif) if has_stranno else None
+
+            pct99_evaluated = [False, False]
+            pct99_exceeded = [[], []]
 
             if has_stranno:
                 for hap_idx in range(2):
@@ -603,23 +651,45 @@ def main():
                     matched_motifs[hap_idx] = get_pipe_value(info, "stranno_motif", motif_idx)
                     hap = f"h{hap_idx + 1}"
                     observed = repeat_counts[hap_idx]
-                    stats = {
-                        "tenk": (
-                            get_pop_median(info, "tenk10k", motif_idx),
-                            get_motif_specific_stat(info, "stranno_tenk10k_stdev", motif_idx),
-                        ),
-                        "aou": (
-                            get_pop_median(info, "aou1027", motif_idx),
-                            get_motif_specific_stat(info, "stranno_aou1027_stdev", motif_idx),
-                        ),
-                        "hprc": (
-                            get_pop_median(info, "hprc256", motif_idx),
-                            get_motif_specific_stat(info, "stranno_hprc256_stdev", motif_idx),
-                        ),
-                    }
 
-                    for pop, (med, sd) in stats.items():
-                        z_values[f"{pop}_{hap}"] = zscore(observed, med, sd)
+                    # LPS-based reference cohorts (AoU1027 and HPRC256)
+                    lps_stats = [
+                        ("aou", "AOU1027", "aou1027"),
+                        ("hprc", "HPRC256", "hprc256"),
+                    ]
+                    for pop_key, pop_label, pop_prefix in lps_stats:
+                        med = get_pop_median(info, pop_prefix, motif_idx)
+                        p99 = get_pop_pct99(info, pop_prefix, motif_idx)
+                        sd = robust_sd(
+                            get_motif_specific_stat(info, f"stranno_{pop_prefix}_stdev", motif_idx),
+                            med,
+                            p99,
+                        )
+                        z_values[f"{pop_key}_{hap}"] = zscore(observed, med, sd)
+                        if not math.isnan(observed) and not math.isnan(p99):
+                            pct99_evaluated[hap_idx] = True
+                            if observed > p99 and (math.isnan(med) or (observed - med) >= 1.0):
+                                pct99_exceeded[hap_idx].append(pop_label)
+
+            # Flag alleles whose LPS motif is not present in stranno_motif
+            # (or does not match any reference motif when stranno is absent).
+            novel_motifs = [None, None]
+            for hap_idx in range(2):
+                lps_motif = lps_motifs[hap_idx]
+                if alleles[hap_idx] is None or not lps_motif:
+                    continue
+                if has_stranno:
+                    is_novel = motif_indices[hap_idx] is None
+                else:
+                    is_novel = bool(ref_motifs) and all(
+                        motif_matches(lps_motif, rm) == 0 for rm in ref_motifs
+                    )
+                novel_motifs[hap_idx] = "TRUE" if is_novel else "FALSE"
+
+            if novel_motifs[0] is not None:
+                info["TR_H1_NOVEL_MOTIF"] = novel_motifs[0]
+            if novel_motifs[1] is not None:
+                info["TR_H2_NOVEL_MOTIF"] = novel_motifs[1]
 
             # Parse Allele Lengths (AL in base pairs) from FORMAT
             a1_al, a2_al = parse_two_values(fmt_dict.get("AL", ""))
@@ -633,32 +703,77 @@ def main():
             if not math.isnan(a2_al):
                 info["TR_H2_AL"] = fmt_num(a2_al)
 
-            # TRExplorer HPRC256:Length is floor(total allele bp / motif bp).
-            # Convert ATaRVa AL to the same repeat-count definition before comparison.
+            # Total-length reference cohorts (HPRC256_TL and TENK10K):
+            # Prefer the locus VCF reference motif (e.g. GCN for polyalanine tracts,
+            # AAAAG for RFC1) so full-locus allele lengths are never compared against
+            # shorter pure sub-motifs, and motif-switch expansions remain scored.
+            tl_motif_indices = [
+                ref_motif_idx if ref_motif_idx is not None else motif_indices[0],
+                ref_motif_idx if ref_motif_idx is not None else motif_indices[1],
+            ]
             tl_repeat_counts = [float("nan"), float("nan")]
             for hap_idx, allele_length in enumerate((a1_al, a2_al)):
-                matched_motif = matched_motifs[hap_idx]
-                if matched_motif and not math.isnan(allele_length):
-                    tl_repeat_counts[hap_idx] = math.floor(allele_length / len(matched_motif))
+                tl_idx = tl_motif_indices[hap_idx]
+                tl_motif = get_pipe_value(info, "stranno_motif", tl_idx) if tl_idx is not None else None
+                if tl_motif and not math.isnan(allele_length):
+                    tl_repeat_counts[hap_idx] = math.floor(allele_length / len(tl_motif))
             a1_tl_repcn, a2_tl_repcn = tl_repeat_counts
 
-            # Calculate HPRC256 Total Length z-score in repeat-count units.
+            # Calculate Total Length z-scores (TENK10K and HPRC256_TL) in repeat-count units.
             z_tl_h1 = float("nan")
             z_tl_h2 = float("nan")
 
             if has_stranno:
                 tl_zscores = [float("nan"), float("nan")]
                 for hap_idx in range(2):
-                    motif_idx = motif_indices[hap_idx]
-                    if motif_idx is None:
+                    tl_idx = tl_motif_indices[hap_idx]
+                    if tl_idx is None:
                         continue
-                    med_tl = get_pop_median(info, "hprc256totallength", motif_idx)
-                    sd_tl = get_motif_specific_stat(info, "stranno_hprc256totallength_stdev", motif_idx)
-                    tl_zscores[hap_idx] = zscore(
-                        tl_repeat_counts[hap_idx], med_tl, sd_tl,
+                    hap = f"h{hap_idx + 1}"
+                    obs_tl = tl_repeat_counts[hap_idx]
+
+                    # TENK10K (total repeat count)
+                    med_tenk = get_pop_median(info, "tenk10k", tl_idx)
+                    p99_tenk = get_pop_pct99(info, "tenk10k", tl_idx)
+                    sd_tenk = robust_sd(
+                        get_motif_specific_stat(info, "stranno_tenk10k_stdev", tl_idx),
+                        med_tenk,
+                        p99_tenk,
+                    )
+                    z_values[f"tenk_{hap}"] = zscore(
+                        obs_tl, med_tenk, sd_tenk,
                         lambda_sd=0.5, min_sd=0.5, min_repeat_diff=1.0,
                     )
+                    if not math.isnan(obs_tl) and not math.isnan(p99_tenk):
+                        pct99_evaluated[hap_idx] = True
+                        if obs_tl > p99_tenk and (math.isnan(med_tenk) or (obs_tl - med_tenk) >= 1.0):
+                            pct99_exceeded[hap_idx].append("TENK10K")
+
+                    # HPRC256 Total Length
+                    med_tl = get_pop_median(info, "hprc256totallength", tl_idx)
+                    p99_tl = get_pop_pct99(info, "hprc256totallength", tl_idx)
+                    sd_tl = robust_sd(
+                        get_motif_specific_stat(info, "stranno_hprc256totallength_stdev", tl_idx),
+                        med_tl,
+                        p99_tl,
+                    )
+                    tl_zscores[hap_idx] = zscore(
+                        obs_tl, med_tl, sd_tl,
+                        lambda_sd=0.5, min_sd=0.5, min_repeat_diff=1.0,
+                    )
+                    if not math.isnan(obs_tl) and not math.isnan(p99_tl):
+                        pct99_evaluated[hap_idx] = True
+                        if obs_tl > p99_tl and (math.isnan(med_tl) or (obs_tl - med_tl) >= 1.0):
+                            pct99_exceeded[hap_idx].append("HPRC256_TL")
+
                 z_tl_h1, z_tl_h2 = tl_zscores
+
+            for hap_idx in range(2):
+                if pct99_evaluated[hap_idx]:
+                    hnum = hap_idx + 1
+                    exceeded = pct99_exceeded[hap_idx]
+                    info[f"TR_H{hnum}_EXCEEDS_PCT99"] = "TRUE" if exceeded else "FALSE"
+                    info[f"TR_H{hnum}_PCT99_COHORTS"] = ",".join(exceeded) if exceeded else "NONE"
 
             rec = {
                 "fields": fields,
