@@ -202,6 +202,7 @@ process ATARVA {
         -r ${params.atarva_bed} \\
         --strict \\
         --aln-format ${formatArg} \\
+        --haplotag HP \\
         --karyotype ${karyotype} \\
         --decompose \\
         -o ${sample}.atarva.vcf
