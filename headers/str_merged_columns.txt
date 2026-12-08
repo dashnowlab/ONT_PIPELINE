@@ -21,35 +21,14 @@ REFCN
 DISEASE_GENES
 OMIM_phenotype_merged
 OMIM_inheritance_merged
-OMIM_morbid_merged
-OMIM_morbid_candidate_merged
-OMIM_ID_merged
 GenCC_disease_merged
-GenCC_moi_merged
 GenCC_classification_merged
-GenCC_pmid_merged
-ACMG_class
-ACMG_merged
-Genic
-Exonic
-Intronic
-Novel
-pLOF
-highest_PLI
-GnomAD_pLI_merged
-LOEUF_bin_merged
-
-# === Genotype & ATaRVa Call Summary ===
+GenCC_moi_merged
 SAMPLE__GT
 SAMPLE__AL
 SAMPLE__CN
 SAMPLE__LPS
 SAMPLE__LPM
-#SAMPLE__DP
-#SAMPLE__SD
-
-
-
 # === Cohort Z-Scores, One-Sided P-Values & BH PADJ ===
 #TR_AOU1027_H1_Z
 #TR_AOU1027_H1_P
@@ -75,6 +54,20 @@ TR_TENK10K_H1_PADJ
 #TR_TENK10K_H2_Z
 #TR_TENK10K_H2_P
 TR_TENK10K_H2_PADJ
+# === Genotype & ATaRVa Call Summary ===
+
+#SAMPLE__DP
+#SAMPLE__SD
+ACMG_class
+ACMG_merged
+Genic
+Exonic
+Intronic
+Novel
+pLOF
+highest_PLI
+GnomAD_pLI_merged
+LOEUF_bin_merged
 
 # === stranno Reference Population Statistics ===
 stranno_motif
@@ -105,7 +98,6 @@ stranno_tenk10k_pct99_adjusted
 stranno_tenk10k_stdev
 
 # === Allele Sequences & Additional ATaRVa VCF Fields ===
-
 #AC
 #AN
 #AFD
@@ -125,6 +117,10 @@ stranno_tenk10k_stdev
 #SAMPLE__PS
 
 # === AnnotSV / htsSidra Gene & Transcript Annotations ===
+OMIM_morbid_merged
+OMIM_morbid_candidate_merged
+OMIM_ID_merged
+GenCC_pmid_merged
 AnnotSV_ID
 SV_chrom
 SV_start
