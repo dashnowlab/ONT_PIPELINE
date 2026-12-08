@@ -456,6 +456,78 @@ def get_pop_pct99(info_dict, pop_prefix, motif_idx):
     return val
 
 
+STRANNO_MEDIAN_HEADER_RE = re.compile(r"^##INFO=<ID=stranno_([A-Za-z0-9]+)_median,")
+STRANNO_MEDIAN_KEY_RE = re.compile(r"^stranno_([A-Za-z0-9]+)_median$")
+
+
+def cohort_spec_from_prefix(prefix):
+    """
+    Classify a stranno cohort prefix into (mode, output_label).
+      - 'tl' (Total Length): prefixes ending with 'totallength' or 'tenk10k'
+      - 'lps' (Longest Pure Segment): all other prefixes
+    Examples:
+      'aou1'                -> ('lps', 'AOU1')
+      'aou2high'            -> ('lps', 'AOU2HIGH')
+      'aou2mid'             -> ('lps', 'AOU2MID')
+      'asm305'              -> ('lps', 'ASM305')
+      'hprc256'             -> ('lps', 'HPRC256')
+      'aou2hightotallength' -> ('tl',  'AOU2HIGH_TL')
+      'aou2midtotallength'  -> ('tl',  'AOU2MID_TL')
+      'asm305totallength'   -> ('tl',  'ASM305_TL')
+      'hprc256totallength'  -> ('tl',  'HPRC256_TL')
+      'tenk10k'             -> ('tl',  'TENK10K')
+    """
+    p = prefix.lower()
+    if p.endswith("totallength"):
+        base = p[:-len("totallength")].upper()
+        return "tl", f"{base}_TL"
+    if p == "tenk10k":
+        return "tl", "TENK10K"
+    return "lps", p.upper()
+
+
+def discover_stranno_cohorts(meta_lines):
+    """Discover all stranno_<prefix>_median cohorts from VCF header lines in deterministic order."""
+    prefixes = set()
+    for line in meta_lines:
+        m = STRANNO_MEDIAN_HEADER_RE.match(line)
+        if m:
+            prefixes.add(m.group(1))
+    lps_cohorts = []
+    tl_cohorts = []
+    for prefix in sorted(prefixes):
+        mode, label = cohort_spec_from_prefix(prefix)
+        entry = (prefix, label, mode)
+        if mode == "tl":
+            tl_cohorts.append(entry)
+        else:
+            lps_cohorts.append(entry)
+    return lps_cohorts, tl_cohorts
+
+
+def build_cohort_headers(lps_cohorts, tl_cohorts):
+    headers = []
+    for prefix, label, _ in lps_cohorts:
+        headers.extend([
+            f'##INFO=<ID=TR_{label}_H1_Z,Number=1,Type=Float,Description="Allele 1 LPS z-score using stranno_{prefix} median/stdev (pct99-capped)">',
+            f'##INFO=<ID=TR_{label}_H2_Z,Number=1,Type=Float,Description="Allele 2 LPS z-score using stranno_{prefix} median/stdev (pct99-capped)">',
+            f'##INFO=<ID=TR_{label}_H1_P,Number=1,Type=Float,Description="Allele 1 LPS one-sided upper-tail p-value for expansion">',
+            f'##INFO=<ID=TR_{label}_H2_P,Number=1,Type=Float,Description="Allele 2 LPS one-sided upper-tail p-value for expansion">',
+            f'##INFO=<ID=TR_{label}_H1_PADJ,Number=1,Type=Float,Description="Allele 1 LPS BH-adjusted p-value">',
+            f'##INFO=<ID=TR_{label}_H2_PADJ,Number=1,Type=Float,Description="Allele 2 LPS BH-adjusted p-value">',
+        ])
+    for prefix, label, _ in tl_cohorts:
+        headers.extend([
+            f'##INFO=<ID=TR_{label}_H1_Z,Number=1,Type=Float,Description="Allele 1 total length z-score using AL-derived repeat count and stranno_{prefix} median/stdev (pct99-capped)">',
+            f'##INFO=<ID=TR_{label}_H2_Z,Number=1,Type=Float,Description="Allele 2 total length z-score using AL-derived repeat count and stranno_{prefix} median/stdev (pct99-capped)">',
+            f'##INFO=<ID=TR_{label}_H1_P,Number=1,Type=Float,Description="Allele 1 total length one-sided upper-tail p-value for expansion">',
+            f'##INFO=<ID=TR_{label}_H2_P,Number=1,Type=Float,Description="Allele 2 total length one-sided upper-tail p-value for expansion">',
+            f'##INFO=<ID=TR_{label}_H1_PADJ,Number=1,Type=Float,Description="Allele 1 total length BH-adjusted p-value">',
+            f'##INFO=<ID=TR_{label}_H2_PADJ,Number=1,Type=Float,Description="Allele 2 total length BH-adjusted p-value">',
+        ])
+    return headers
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Annotate ATaRVa VCF with AoU-style sequence-derived LPS, adaptive regularized z-scores, and p-values."
@@ -476,7 +548,7 @@ def main():
     sample_name = args.sample_name
     output_vcf = args.output_vcf
 
-    new_headers = [
+    base_headers = [
         '##INFO=<ID=TR_MATCHED_MOTIF_INDEX,Number=1,Type=Integer,Description="Shared allele index in stranno_motif used for count/stat lookup; omitted when alleles differ">',
         '##INFO=<ID=TR_MATCHED_MOTIF,Number=1,Type=String,Description="Shared allele motif from stranno_motif used for count/stat lookup; omitted when alleles differ">',
         '##INFO=<ID=TR_H1_MATCHED_MOTIF_INDEX,Number=1,Type=Integer,Description="Allele 1 index in stranno_motif matched to sequence-derived LPS motif">',
@@ -501,44 +573,24 @@ def main():
         '##INFO=<ID=TR_H2_EXCEEDS_PCT99,Number=1,Type=String,Description="TRUE if allele 2 exceeds population 99th percentile in any evaluated cohort, FALSE otherwise">',
         '##INFO=<ID=TR_H1_PCT99_COHORTS,Number=1,Type=String,Description="Comma-separated list of cohorts where allele 1 exceeds population 99th percentile (or NONE)">',
         '##INFO=<ID=TR_H2_PCT99_COHORTS,Number=1,Type=String,Description="Comma-separated list of cohorts where allele 2 exceeds population 99th percentile (or NONE)">',
-
-        '##INFO=<ID=TR_TENK10K_H1_Z,Number=1,Type=Float,Description="Allele 1 total length z-score using AL-derived repeat count and stranno_tenk10k median/stdev (pct99-capped)">',
-        '##INFO=<ID=TR_TENK10K_H2_Z,Number=1,Type=Float,Description="Allele 2 total length z-score using AL-derived repeat count and stranno_tenk10k median/stdev (pct99-capped)">',
-        '##INFO=<ID=TR_TENK10K_H1_P,Number=1,Type=Float,Description="Allele 1 one-sided upper-tail p-value for expansion">',
-        '##INFO=<ID=TR_TENK10K_H2_P,Number=1,Type=Float,Description="Allele 2 one-sided upper-tail p-value for expansion">',
-        '##INFO=<ID=TR_TENK10K_H1_PADJ,Number=1,Type=Float,Description="Allele 1 BH-adjusted p-value">',
-        '##INFO=<ID=TR_TENK10K_H2_PADJ,Number=1,Type=Float,Description="Allele 2 BH-adjusted p-value">',
-
-        '##INFO=<ID=TR_AOU1027_H1_Z,Number=1,Type=Float,Description="Allele 1 LPS z-score using stranno_aou1027 median/stdev (pct99-capped)">',
-        '##INFO=<ID=TR_AOU1027_H2_Z,Number=1,Type=Float,Description="Allele 2 LPS z-score using stranno_aou1027 median/stdev (pct99-capped)">',
-        '##INFO=<ID=TR_AOU1027_H1_P,Number=1,Type=Float,Description="Allele 1 one-sided upper-tail p-value for expansion">',
-        '##INFO=<ID=TR_AOU1027_H2_P,Number=1,Type=Float,Description="Allele 2 one-sided upper-tail p-value for expansion">',
-        '##INFO=<ID=TR_AOU1027_H1_PADJ,Number=1,Type=Float,Description="Allele 1 BH-adjusted p-value">',
-        '##INFO=<ID=TR_AOU1027_H2_PADJ,Number=1,Type=Float,Description="Allele 2 BH-adjusted p-value">',
-
-        '##INFO=<ID=TR_HPRC256_H1_Z,Number=1,Type=Float,Description="Allele 1 LPS z-score using stranno_hprc256 median/stdev (pct99-capped)">',
-        '##INFO=<ID=TR_HPRC256_H2_Z,Number=1,Type=Float,Description="Allele 2 LPS z-score using stranno_hprc256 median/stdev (pct99-capped)">',
-        '##INFO=<ID=TR_HPRC256_H1_P,Number=1,Type=Float,Description="Allele 1 one-sided upper-tail p-value for expansion">',
-        '##INFO=<ID=TR_HPRC256_H2_P,Number=1,Type=Float,Description="Allele 2 one-sided upper-tail p-value for expansion">',
-        '##INFO=<ID=TR_HPRC256_H1_PADJ,Number=1,Type=Float,Description="Allele 1 BH-adjusted p-value">',
-        '##INFO=<ID=TR_HPRC256_H2_PADJ,Number=1,Type=Float,Description="Allele 2 BH-adjusted p-value">',
+        '##INFO=<ID=TR_MIN_PADJ,Number=1,Type=Float,Description="Minimum BH-adjusted p-value across all evaluated cohorts and alleles (H1, H2)">',
+        '##INFO=<ID=TR_N_SIG_COHORTS,Number=1,Type=Integer,Description="Number of evaluated cohorts with BH-adjusted p-value < 0.05 in either allele (H1 or H2)">',
+        '##INFO=<ID=TR_SIG_COHORTS,Number=1,Type=String,Description="Comma-separated list of cohorts with BH-adjusted p-value < 0.05 in either allele (or NONE)">',
+        '##INFO=<ID=TR_MAX_Z,Number=1,Type=Float,Description="Maximum regularized z-score across all evaluated cohorts and alleles (H1, H2)">',
 
         '##INFO=<ID=TR_H1_AL,Number=1,Type=Float,Description="Allele 1 length in base pairs from FORMAT/AL">',
         '##INFO=<ID=TR_H2_AL,Number=1,Type=Float,Description="Allele 2 length in base pairs from FORMAT/AL">',
         '##INFO=<ID=TR_H1_TL_REPCN,Number=1,Type=Integer,Description="Allele 1 total length in repeat units, calculated as floor(FORMAT/AL divided by motif length)">',
         '##INFO=<ID=TR_H2_TL_REPCN,Number=1,Type=Integer,Description="Allele 2 total length in repeat units, calculated as floor(FORMAT/AL divided by motif length)">',
-        '##INFO=<ID=TR_HPRC256_TL_H1_Z,Number=1,Type=Float,Description="Allele 1 total length z-score using AL-derived repeat count and stranno_hprc256totallength median/stdev (pct99-capped)">',
-        '##INFO=<ID=TR_HPRC256_TL_H2_Z,Number=1,Type=Float,Description="Allele 2 total length z-score using AL-derived repeat count and stranno_hprc256totallength median/stdev (pct99-capped)">',
-        '##INFO=<ID=TR_HPRC256_TL_H1_P,Number=1,Type=Float,Description="Allele 1 total length one-sided upper-tail p-value for expansion">',
-        '##INFO=<ID=TR_HPRC256_TL_H2_P,Number=1,Type=Float,Description="Allele 2 total length one-sided upper-tail p-value for expansion">',
-        '##INFO=<ID=TR_HPRC256_TL_H1_PADJ,Number=1,Type=Float,Description="Allele 1 total length BH-adjusted p-value">',
-        '##INFO=<ID=TR_HPRC256_TL_H2_PADJ,Number=1,Type=Float,Description="Allele 2 total length BH-adjusted p-value">',
     ]
 
     meta_lines = []
     header_line = None
     records = []
     sample_col_idx = None
+    lps_cohorts = []
+    tl_cohorts = []
+    all_cohorts = []
 
     with open(input_vcf) as fin:
         for line in fin:
@@ -550,6 +602,13 @@ def main():
                 header_fields = line.rstrip("\n").split("\t")
                 sample_col_idx = get_sample_col_idx(header_fields, sample_name)
                 header_line = line
+                lps_cohorts, tl_cohorts = discover_stranno_cohorts(meta_lines)
+                all_cohorts = lps_cohorts + tl_cohorts
+                print(
+                    f"Discovered {len(lps_cohorts)} LPS cohort(s): {[c[1] for c in lps_cohorts]} | "
+                    f"{len(tl_cohorts)} TL cohort(s): {[c[1] for c in tl_cohorts]}",
+                    file=sys.stderr,
+                )
                 continue
 
             fields = line.rstrip("\n").split("\t")
@@ -626,14 +685,10 @@ def main():
             if not math.isnan(a2_rep):
                 info["TR_H2_LPS"] = fmt_num(a2_rep)
 
-            z_values = {
-                "tenk_h1": float("nan"),
-                "tenk_h2": float("nan"),
-                "aou_h1": float("nan"),
-                "aou_h2": float("nan"),
-                "hprc_h1": float("nan"),
-                "hprc_h2": float("nan"),
-            }
+            z_values = {}
+            for _, label, _ in all_cohorts:
+                z_values[f"{label}_H1"] = float("nan")
+                z_values[f"{label}_H2"] = float("nan")
 
             has_stranno = "stranno_motif" in info and "stranno_motif_counts" in info
             ref_motif_idx = select_motif_index(info, vcf_motif) if has_stranno else None
@@ -649,15 +704,11 @@ def main():
                         continue
 
                     matched_motifs[hap_idx] = get_pipe_value(info, "stranno_motif", motif_idx)
-                    hap = f"h{hap_idx + 1}"
+                    hap = f"H{hap_idx + 1}"
                     observed = repeat_counts[hap_idx]
 
-                    # LPS-based reference cohorts (AoU1027 and HPRC256)
-                    lps_stats = [
-                        ("aou", "AOU1027", "aou1027"),
-                        ("hprc", "HPRC256", "hprc256"),
-                    ]
-                    for pop_key, pop_label, pop_prefix in lps_stats:
+                    # Auto-discovered LPS-based reference cohorts
+                    for pop_prefix, pop_label, _ in lps_cohorts:
                         med = get_pop_median(info, pop_prefix, motif_idx)
                         p99 = get_pop_pct99(info, pop_prefix, motif_idx)
                         sd = robust_sd(
@@ -665,7 +716,7 @@ def main():
                             med,
                             p99,
                         )
-                        z_values[f"{pop_key}_{hap}"] = zscore(observed, med, sd)
+                        z_values[f"{pop_label}_{hap}"] = zscore(observed, med, sd)
                         if not math.isnan(observed) and not math.isnan(p99):
                             pct99_evaluated[hap_idx] = True
                             if observed > p99 and (math.isnan(med) or (observed - med) >= 1.0):
@@ -703,7 +754,7 @@ def main():
             if not math.isnan(a2_al):
                 info["TR_H2_AL"] = fmt_num(a2_al)
 
-            # Total-length reference cohorts (HPRC256_TL and TENK10K):
+            # Total-length reference cohorts (*totallength and tenk10k):
             # Prefer the locus VCF reference motif (e.g. GCN for polyalanine tracts,
             # AAAAG for RFC1) so full-locus allele lengths are never compared against
             # shorter pure sub-motifs, and motif-switch expansions remain scored.
@@ -719,54 +770,31 @@ def main():
                     tl_repeat_counts[hap_idx] = math.floor(allele_length / len(tl_motif))
             a1_tl_repcn, a2_tl_repcn = tl_repeat_counts
 
-            # Calculate Total Length z-scores (TENK10K and HPRC256_TL) in repeat-count units.
-            z_tl_h1 = float("nan")
-            z_tl_h2 = float("nan")
-
+            # Calculate Total Length z-scores for all auto-discovered TL cohorts
             if has_stranno:
-                tl_zscores = [float("nan"), float("nan")]
                 for hap_idx in range(2):
                     tl_idx = tl_motif_indices[hap_idx]
                     if tl_idx is None:
                         continue
-                    hap = f"h{hap_idx + 1}"
+                    hap = f"H{hap_idx + 1}"
                     obs_tl = tl_repeat_counts[hap_idx]
 
-                    # TENK10K (total repeat count)
-                    med_tenk = get_pop_median(info, "tenk10k", tl_idx)
-                    p99_tenk = get_pop_pct99(info, "tenk10k", tl_idx)
-                    sd_tenk = robust_sd(
-                        get_motif_specific_stat(info, "stranno_tenk10k_stdev", tl_idx),
-                        med_tenk,
-                        p99_tenk,
-                    )
-                    z_values[f"tenk_{hap}"] = zscore(
-                        obs_tl, med_tenk, sd_tenk,
-                        lambda_sd=0.5, min_sd=0.5, min_repeat_diff=1.0,
-                    )
-                    if not math.isnan(obs_tl) and not math.isnan(p99_tenk):
-                        pct99_evaluated[hap_idx] = True
-                        if obs_tl > p99_tenk and (math.isnan(med_tenk) or (obs_tl - med_tenk) >= 1.0):
-                            pct99_exceeded[hap_idx].append("TENK10K")
-
-                    # HPRC256 Total Length
-                    med_tl = get_pop_median(info, "hprc256totallength", tl_idx)
-                    p99_tl = get_pop_pct99(info, "hprc256totallength", tl_idx)
-                    sd_tl = robust_sd(
-                        get_motif_specific_stat(info, "stranno_hprc256totallength_stdev", tl_idx),
-                        med_tl,
-                        p99_tl,
-                    )
-                    tl_zscores[hap_idx] = zscore(
-                        obs_tl, med_tl, sd_tl,
-                        lambda_sd=0.5, min_sd=0.5, min_repeat_diff=1.0,
-                    )
-                    if not math.isnan(obs_tl) and not math.isnan(p99_tl):
-                        pct99_evaluated[hap_idx] = True
-                        if obs_tl > p99_tl and (math.isnan(med_tl) or (obs_tl - med_tl) >= 1.0):
-                            pct99_exceeded[hap_idx].append("HPRC256_TL")
-
-                z_tl_h1, z_tl_h2 = tl_zscores
+                    for pop_prefix, pop_label, _ in tl_cohorts:
+                        med_tl = get_pop_median(info, pop_prefix, tl_idx)
+                        p99_tl = get_pop_pct99(info, pop_prefix, tl_idx)
+                        sd_tl = robust_sd(
+                            get_motif_specific_stat(info, f"stranno_{pop_prefix}_stdev", tl_idx),
+                            med_tl,
+                            p99_tl,
+                        )
+                        z_values[f"{pop_label}_{hap}"] = zscore(
+                            obs_tl, med_tl, sd_tl,
+                            lambda_sd=0.5, min_sd=0.5, min_repeat_diff=1.0,
+                        )
+                        if not math.isnan(obs_tl) and not math.isnan(p99_tl):
+                            pct99_evaluated[hap_idx] = True
+                            if obs_tl > p99_tl and (math.isnan(med_tl) or (obs_tl - med_tl) >= 1.0):
+                                pct99_exceeded[hap_idx].append(pop_label)
 
             for hap_idx in range(2):
                 if pct99_evaluated[hap_idx]:
@@ -790,9 +818,9 @@ def main():
                 "a2_al": a2_al,
                 "a1_tl_repcn": a1_tl_repcn,
                 "a2_tl_repcn": a2_tl_repcn,
-                "hprc_tl_h1": z_tl_h1,
-                "hprc_tl_h2": z_tl_h2,
-                **z_values,
+                "z": z_values,
+                "p": {},
+                "padj": {},
             }
 
             records.append(rec)
@@ -801,25 +829,48 @@ def main():
         sys.exit("ERROR: VCF header not found")
 
     for rec in records:
-        for pop in ["tenk", "aou", "hprc"]:
-            rec[f"p_{pop}_h1"] = norm_sf(rec[f"{pop}_h1"])
-            rec[f"p_{pop}_h2"] = norm_sf(rec[f"{pop}_h2"])
-        rec["p_hprc_tl_h1"] = norm_sf(rec["hprc_tl_h1"])
-        rec["p_hprc_tl_h2"] = norm_sf(rec["hprc_tl_h2"])
+        for _, label, _ in all_cohorts:
+            rec["p"][f"{label}_H1"] = norm_sf(rec["z"][f"{label}_H1"])
+            rec["p"][f"{label}_H2"] = norm_sf(rec["z"][f"{label}_H2"])
 
-    for pop in ["tenk", "aou", "hprc"]:
-        padj_h1 = p_adj_bh([r[f"p_{pop}_h1"] for r in records])
-        padj_h2 = p_adj_bh([r[f"p_{pop}_h2"] for r in records])
-
+    for _, label, _ in all_cohorts:
+        padj_h1 = p_adj_bh([r["p"][f"{label}_H1"] for r in records])
+        padj_h2 = p_adj_bh([r["p"][f"{label}_H2"] for r in records])
         for i, rec in enumerate(records):
-            rec[f"padj_{pop}_h1"] = padj_h1[i]
-            rec[f"padj_{pop}_h2"] = padj_h2[i]
+            rec["padj"][f"{label}_H1"] = padj_h1[i]
+            rec["padj"][f"{label}_H2"] = padj_h2[i]
 
-    padj_tl_h1 = p_adj_bh([r["p_hprc_tl_h1"] for r in records])
-    padj_tl_h2 = p_adj_bh([r["p_hprc_tl_h2"] for r in records])
-    for i, rec in enumerate(records):
-        rec["padj_hprc_tl_h1"] = padj_tl_h1[i]
-        rec["padj_hprc_tl_h2"] = padj_tl_h2[i]
+    for rec in records:
+        finite_padjs = []
+        finite_zs = []
+        sig_cohorts = []
+        evaluated_any_padj = False
+        for _, label, _ in all_cohorts:
+            p1 = rec["padj"][f"{label}_H1"]
+            p2 = rec["padj"][f"{label}_H2"]
+            z1 = rec["z"][f"{label}_H1"]
+            z2 = rec["z"][f"{label}_H2"]
+
+            cohort_sig = False
+            for pv in (p1, p2):
+                if isinstance(pv, (int, float)) and math.isfinite(pv):
+                    evaluated_any_padj = True
+                    finite_padjs.append(pv)
+                    if pv < 0.05:
+                        cohort_sig = True
+            if cohort_sig:
+                sig_cohorts.append(label)
+
+            for zv in (z1, z2):
+                if isinstance(zv, (int, float)) and math.isfinite(zv):
+                    finite_zs.append(zv)
+
+        rec["min_padj"] = min(finite_padjs) if finite_padjs else float("nan")
+        rec["max_z"] = max(finite_zs) if finite_zs else float("nan")
+        rec["n_sig_cohorts"] = len(sig_cohorts) if evaluated_any_padj else None
+        rec["sig_cohorts"] = (",".join(sig_cohorts) if sig_cohorts else "NONE") if evaluated_any_padj else None
+
+    new_headers = base_headers + build_cohort_headers(lps_cohorts, tl_cohorts)
 
     with open(output_vcf, "w") as fout:
         existing_header_ids = set()
@@ -869,36 +920,22 @@ def main():
 
             info["TR_H1_REPCN"] = fmt_num(rec["a1_rep"])
             info["TR_H2_REPCN"] = fmt_num(rec["a2_rep"])
-
-            info["TR_TENK10K_H1_Z"] = fmt_num(rec["tenk_h1"])
-            info["TR_TENK10K_H2_Z"] = fmt_num(rec["tenk_h2"])
-            info["TR_TENK10K_H1_P"] = fmt_num(rec["p_tenk_h1"])
-            info["TR_TENK10K_H2_P"] = fmt_num(rec["p_tenk_h2"])
-            info["TR_TENK10K_H1_PADJ"] = fmt_num(rec["padj_tenk_h1"])
-            info["TR_TENK10K_H2_PADJ"] = fmt_num(rec["padj_tenk_h2"])
-
-            info["TR_AOU1027_H1_Z"] = fmt_num(rec["aou_h1"])
-            info["TR_AOU1027_H2_Z"] = fmt_num(rec["aou_h2"])
-            info["TR_AOU1027_H1_P"] = fmt_num(rec["p_aou_h1"])
-            info["TR_AOU1027_H2_P"] = fmt_num(rec["p_aou_h2"])
-            info["TR_AOU1027_H1_PADJ"] = fmt_num(rec["padj_aou_h1"])
-            info["TR_AOU1027_H2_PADJ"] = fmt_num(rec["padj_aou_h2"])
-
-            info["TR_HPRC256_H1_Z"] = fmt_num(rec["hprc_h1"])
-            info["TR_HPRC256_H2_Z"] = fmt_num(rec["hprc_h2"])
-            info["TR_HPRC256_H1_P"] = fmt_num(rec["p_hprc_h1"])
-            info["TR_HPRC256_H2_P"] = fmt_num(rec["p_hprc_h2"])
-            info["TR_HPRC256_H1_PADJ"] = fmt_num(rec["padj_hprc_h1"])
-            info["TR_HPRC256_H2_PADJ"] = fmt_num(rec["padj_hprc_h2"])
-
             info["TR_H1_TL_REPCN"] = fmt_num(rec["a1_tl_repcn"])
             info["TR_H2_TL_REPCN"] = fmt_num(rec["a2_tl_repcn"])
-            info["TR_HPRC256_TL_H1_Z"] = fmt_num(rec["hprc_tl_h1"])
-            info["TR_HPRC256_TL_H2_Z"] = fmt_num(rec["hprc_tl_h2"])
-            info["TR_HPRC256_TL_H1_P"] = fmt_num(rec["p_hprc_tl_h1"])
-            info["TR_HPRC256_TL_H2_P"] = fmt_num(rec["p_hprc_tl_h2"])
-            info["TR_HPRC256_TL_H1_PADJ"] = fmt_num(rec["padj_hprc_tl_h1"])
-            info["TR_HPRC256_TL_H2_PADJ"] = fmt_num(rec["padj_hprc_tl_h2"])
+            info["TR_MIN_PADJ"] = fmt_num(rec["min_padj"])
+            info["TR_MAX_Z"] = fmt_num(rec["max_z"])
+            if rec["n_sig_cohorts"] is not None:
+                info["TR_N_SIG_COHORTS"] = str(rec["n_sig_cohorts"])
+            if rec["sig_cohorts"] is not None:
+                info["TR_SIG_COHORTS"] = rec["sig_cohorts"]
+
+            for _, label, _ in all_cohorts:
+                info[f"TR_{label}_H1_Z"] = fmt_num(rec["z"][f"{label}_H1"])
+                info[f"TR_{label}_H2_Z"] = fmt_num(rec["z"][f"{label}_H2"])
+                info[f"TR_{label}_H1_P"] = fmt_num(rec["p"][f"{label}_H1"])
+                info[f"TR_{label}_H2_P"] = fmt_num(rec["p"][f"{label}_H2"])
+                info[f"TR_{label}_H1_PADJ"] = fmt_num(rec["padj"][f"{label}_H1"])
+                info[f"TR_{label}_H2_PADJ"] = fmt_num(rec["padj"][f"{label}_H2"])
 
             rec["fields"][7] = info_to_string(info)
             fout.write("\t".join(rec["fields"]) + "\n")
