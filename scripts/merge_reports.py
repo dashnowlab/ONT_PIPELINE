@@ -252,8 +252,6 @@ def parse_pair_fallback(raw_str, idx):
     parts = raw_str.split(",")
     if idx < len(parts):
         return safe_float(parts[idx])
-    if len(parts) == 1:
-        return safe_float(parts[0])
     return float("nan")
 
 
