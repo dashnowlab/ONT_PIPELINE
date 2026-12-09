@@ -167,7 +167,8 @@ workflow {
     }
     reports = LEFT_JOIN(join_inputs)
     merge_columns = file("${params.software_dir}/headers/str_merged_columns.txt", checkIfExists: true)
-    MERGE_STR_REPORTS(reports.map { sample, tsv -> tsv }.collect(), merge_columns)
+    strchive_json = file("${params.software_dir}/catalogs/STRchive-loci.json", checkIfExists: true)
+    MERGE_STR_REPORTS(reports.map { sample, tsv -> tsv }.collect(), merge_columns, strchive_json)
 }
 
 process ATARVA {
@@ -406,6 +407,7 @@ process MERGE_STR_REPORTS {
     input:
     path final_tsvs
     path columns_file
+    path strchive_json
 
     output:
     path "${params.projectname}.merged.tsv", emit: merged
@@ -417,6 +419,7 @@ process MERGE_STR_REPORTS {
     python3 ${params.merge_reports_script} \\
         -o "${params.projectname}.merged.tsv" \\
         -c "${columns_file}" \\
+        --strchive "${strchive_json}" \\
         ${final_tsvs}
     """
 }

@@ -30,6 +30,22 @@ SAMPLE__CN
 SAMPLE__LPS
 SAMPLE__LPM
 
+# === STRchive Pathogenicity Classification ===
+STRchive_ID
+STRchive_Disease_ID
+STRchive_Inheritance
+STRchive_CLINICAL_FLAG
+STRchive_H1_MOTIF_STATUS
+STRchive_H2_MOTIF_STATUS
+STRchive_H1_LPS_CLASS
+STRchive_H2_LPS_CLASS
+STRchive_H1_TL_CLASS
+STRchive_H2_TL_CLASS
+STRchive_Pathogenic_Motif
+STRchive_Benign_Max
+STRchive_Intermediate_Range
+STRchive_Pathogenic_Min
+
 # === Cross-Cohort Summary & Triage Flags (Start Filtering Here) ===
 TR_MIN_PADJ
 TR_N_SIG_COHORTS
