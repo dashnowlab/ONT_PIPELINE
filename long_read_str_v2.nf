@@ -365,10 +365,8 @@ process HTSSIDRA {
 process LEFT_JOIN {
     tag "${sample}"
 
-    conda "${params.left_join_conda}"
-
-    cpus 2
-    memory '8 GB'
+    cpus 1
+    memory '4 GB'
     time '4h'
 
     publishDir "${atarvaOut}", mode: 'copy',
