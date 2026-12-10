@@ -62,20 +62,20 @@ TR_H2_PCT99_COHORTS
 TR_H1_LPS_MOTIF
 TR_H2_LPS_MOTIF
 
-# === Cohort Adjusted P-Values (PADJ) — LPS & Total Length (all 10 cohorts) ===
-# Primary LPS cohorts (AoU2Mid 11,150; AoU2High 1,145; HPRC256 256; AoU1 1,027; Asm305 305)
+# === Cohort Adjusted P-Values (PADJ) — LPS & Total Length (8 core long-read cohorts; AoU1 & TenK10K excluded) ===
+# Primary LPS cohorts (AoU2Mid 11,150; AoU2High 1,145; HPRC256 256; Asm305 305)
 TR_AOU2MID_H1_PADJ
 TR_AOU2MID_H2_PADJ
 TR_AOU2HIGH_H1_PADJ
 TR_AOU2HIGH_H2_PADJ
 TR_HPRC256_H1_PADJ
 TR_HPRC256_H2_PADJ
-TR_AOU1_H1_PADJ
-TR_AOU1_H2_PADJ
+#TR_AOU1_H1_PADJ
+#TR_AOU1_H2_PADJ
 TR_ASM305_H1_PADJ
 TR_ASM305_H2_PADJ
 
-# Total Length cohorts (AoU2Mid_TL; AoU2High_TL; HPRC256_TL; Asm305_TL; TenK10K)
+# Total Length cohorts (AoU2Mid_TL; AoU2High_TL; HPRC256_TL; Asm305_TL)
 TR_AOU2MID_TL_H1_PADJ
 TR_AOU2MID_TL_H2_PADJ
 TR_AOU2HIGH_TL_H1_PADJ
@@ -84,8 +84,8 @@ TR_HPRC256_TL_H1_PADJ
 TR_HPRC256_TL_H2_PADJ
 TR_ASM305_TL_H1_PADJ
 TR_ASM305_TL_H2_PADJ
-TR_TENK10K_H1_PADJ
-TR_TENK10K_H2_PADJ
+#TR_TENK10K_H1_PADJ
+#TR_TENK10K_H2_PADJ
 
 # --- Uncomment below if you also want raw Z-scores or unadjusted P-values ---
 #TR_AOU2MID_H1_Z
@@ -137,7 +137,7 @@ ACMG_merged
 Genic
 Exonic
 Intronic
-Novel
+#Novel
 pLOF
 highest_PLI
 GnomAD_pLI_merged
@@ -168,8 +168,8 @@ stranno_motif
 stranno_motif_counts
 stranno_motif_status
 stranno_distance
-stranno_vcf_only_motif
-stranno_vcf_only_motif_counts
+#stranno_vcf_only_motif
+#stranno_vcf_only_motif_counts
 #stranno_aou2mid_median
 stranno_aou2mid_median_adjusted
 #stranno_aou2mid_pct99
@@ -285,15 +285,15 @@ DDD_HI_percent_merged
 #ExAC_pLI_merged
 
 # === AnnotSV Pathogenic / Benign Overlap & Genomic Context ===
-P_ins_phen
-P_ins_hpo
-P_ins_source
-P_ins_coord
+#P_ins_phen
+#P_ins_hpo
+#P_ins_source
+#P_ins_coord
 P_snvindel_nb
 P_snvindel_phen
-B_ins_source
-B_ins_coord
-B_ins_AFmax
+#B_ins_source
+#B_ins_coord
+#B_ins_AFmax
 #B_inv_source
 #B_inv_coord
 #B_inv_AFmax

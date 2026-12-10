@@ -458,6 +458,14 @@ def get_pop_pct99(info_dict, pop_prefix, motif_idx):
 
 STRANNO_MEDIAN_HEADER_RE = re.compile(r"^##INFO=<ID=stranno_([A-Za-z0-9]+)_median,")
 STRANNO_MEDIAN_KEY_RE = re.compile(r"^stranno_([A-Za-z0-9]+)_median$")
+DEFAULT_EXCLUDED_COHORTS = ("tenk10k", "aou1")
+
+
+def parse_excluded_cohorts(raw_value):
+    """Parse comma-separated excluded cohort prefixes/labels into a lowercase set."""
+    if not raw_value or raw_value.strip().lower() in ("none", ""):
+        return set()
+    return {tok.strip().lower() for tok in raw_value.split(",") if tok.strip()}
 
 
 def cohort_spec_from_prefix(prefix):
@@ -486,8 +494,9 @@ def cohort_spec_from_prefix(prefix):
     return "lps", p.upper()
 
 
-def discover_stranno_cohorts(meta_lines):
-    """Discover all stranno_<prefix>_median cohorts from VCF header lines in deterministic order."""
+def discover_stranno_cohorts(meta_lines, excluded_cohorts=None):
+    """Discover stranno_<prefix>_median cohorts from VCF header lines, skipping excluded cohorts."""
+    excluded = {c.lower() for c in (excluded_cohorts or ())}
     prefixes = set()
     for line in meta_lines:
         m = STRANNO_MEDIAN_HEADER_RE.match(line)
@@ -495,14 +504,18 @@ def discover_stranno_cohorts(meta_lines):
             prefixes.add(m.group(1))
     lps_cohorts = []
     tl_cohorts = []
+    skipped_cohorts = []
     for prefix in sorted(prefixes):
         mode, label = cohort_spec_from_prefix(prefix)
+        if prefix.lower() in excluded or label.lower() in excluded:
+            skipped_cohorts.append(label)
+            continue
         entry = (prefix, label, mode)
         if mode == "tl":
             tl_cohorts.append(entry)
         else:
             lps_cohorts.append(entry)
-    return lps_cohorts, tl_cohorts
+    return lps_cohorts, tl_cohorts, skipped_cohorts
 
 
 def build_cohort_headers(lps_cohorts, tl_cohorts):
@@ -541,12 +554,21 @@ def main():
         required=False,
         help="Optional/deprecated (LPS values are calculated from allele sequences)"
     )
+    parser.add_argument(
+        "--exclude-cohorts",
+        default=",".join(DEFAULT_EXCLUDED_COHORTS),
+        help=(
+            "Comma-separated stranno cohort prefixes/labels to exclude from Z/P/PADJ, "
+            "EXCEEDS_PCT99, and cross-cohort summaries (default: tenk10k,aou1; pass 'none' to include all)."
+        ),
+    )
 
     args = parser.parse_args()
 
     input_vcf = args.input_vcf
     sample_name = args.sample_name
     output_vcf = args.output_vcf
+    excluded_cohorts = parse_excluded_cohorts(args.exclude_cohorts)
 
     base_headers = [
         '##INFO=<ID=TR_MATCHED_MOTIF_INDEX,Number=1,Type=Integer,Description="Shared allele index in stranno_motif used for count/stat lookup; omitted when alleles differ">',
@@ -602,11 +624,14 @@ def main():
                 header_fields = line.rstrip("\n").split("\t")
                 sample_col_idx = get_sample_col_idx(header_fields, sample_name)
                 header_line = line
-                lps_cohorts, tl_cohorts = discover_stranno_cohorts(meta_lines)
+                lps_cohorts, tl_cohorts, skipped_cohorts = discover_stranno_cohorts(
+                    meta_lines, excluded_cohorts=excluded_cohorts
+                )
                 all_cohorts = lps_cohorts + tl_cohorts
                 print(
                     f"Discovered {len(lps_cohorts)} LPS cohort(s): {[c[1] for c in lps_cohorts]} | "
-                    f"{len(tl_cohorts)} TL cohort(s): {[c[1] for c in tl_cohorts]}",
+                    f"{len(tl_cohorts)} TL cohort(s): {[c[1] for c in tl_cohorts]} | "
+                    f"Excluded {len(skipped_cohorts)} cohort(s): {skipped_cohorts}",
                     file=sys.stderr,
                 )
                 continue
